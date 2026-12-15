@@ -14,7 +14,6 @@ jobs:
     timeout-minutes: 120
     env:
       CLAWKET_OFFICIAL_BUILD: "0"
-      # Avoid ExpoModulesJSI nested xcframework script that breaks with unsigned builds
       EXPO_USE_PRECOMPILED_MODULES: "0"
     steps:
       - name: Checkout Clawket source
@@ -54,7 +53,6 @@ jobs:
           export CLAWKET_OFFICIAL_BUILD=0
           export EXPO_USE_PRECOMPILED_MODULES=0
           npx expo prebuild --platform ios --no-install
-          # Force-disable precompiled modules in Podfile.properties.json
           node <<'NODE'
           const fs = require('fs');
           const p = 'ios/Podfile.properties.json';
@@ -63,6 +61,43 @@ jobs:
           fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
           console.log('Podfile.properties.json =>', j);
           NODE
+
+      - name: Prepare project for unsigned / self-sign build
+        working-directory: apps/mobile/ios
+        run: |
+          set -euo pipefail
+          # Empty entitlements that require an Apple team (aps, applinks, app groups)
+          for f in Clawket/Clawket.entitlements expo-sharing-extension/expo-sharing-extension.entitlements; do
+            if [ -f "$f" ]; then
+              cat > "$f" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+            <dict/>
+          </plist>
+          PLIST
+              echo "cleared $f"
+            fi
+          done
+
+          python3 <<'PY'
+          from pathlib import Path
+          p = Path('Clawket.xcodeproj/project.pbxproj')
+          text = p.read_text()
+          # Fix bogus team value from Expo prebuild
+          text2 = text.replace('DEVELOPMENT_TEAM = undefined;', 'DEVELOPMENT_TEAM = "";')
+          text2 = text2.replace('CODE_SIGN_STYLE = Automatic;', 'CODE_SIGN_STYLE = Manual;')
+          # Prefer empty identity in project so command-line overrides win cleanly
+          text2 = text2.replace(
+              '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";',
+              '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "";',
+          )
+          if text2 != text:
+              p.write_text(text2)
+              print('patched project.pbxproj signing settings')
+          else:
+              print('project.pbxproj already clean')
+          PY
 
       - name: CocoaPods install
         working-directory: apps/mobile/ios
@@ -91,53 +126,53 @@ jobs:
           DERIVED="${PWD}/DerivedDataUnsigned"
           rm -rf "$DERIVED"
           LOG="$RUNNER_TEMP/xcodebuild-unsigned.log"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
 
-          # Prefer a fully unsigned compile. If Expo nested scripts still choke,
-          # fall back to ad-hoc (- identity) then strip signatures when packaging.
+          COMMON=(
+            -workspace Clawket.xcworkspace
+            -scheme Clawket
+            -configuration Release
+            -sdk iphoneos
+            -destination 'generic/platform=iOS'
+            -derivedDataPath "$DERIVED"
+            ONLY_ACTIVE_ARCH=NO
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+            CODE_SIGN_IDENTITY=
+            CODE_SIGN_ENTITLEMENTS=
+            PROVISIONING_PROFILE_SPECIFIER=
+            DEVELOPMENT_TEAM=
+          )
+
+          echo "Starting xcodebuild (full log -> $LOG; not streamed to Actions)"
           set +e
-          xcodebuild \
-            -workspace Clawket.xcworkspace \
-            -scheme Clawket \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$DERIVED" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            DEVELOPMENT_TEAM="" \
-            ONLY_ACTIVE_ARCH=NO \
-            build 2>&1 | tee "$LOG"
-          RC=${PIPESTATUS[0]}
+          xcodebuild "${COMMON[@]}" build >"$LOG" 2>&1
+          RC=$?
           set -e
+          echo "xcodebuild exit=$RC"
+          tail -n 40 "$LOG" || true
+          cp "$LOG" "$GITHUB_WORKSPACE/dist/xcodebuild-unsigned.log"
 
           if [ "$RC" -ne 0 ]; then
-            echo "Unsigned CODE_SIGNING_ALLOWED=NO failed (rc=$RC). Retrying with ad-hoc CODE_SIGN_IDENTITY=- ..."
-            rm -rf "$DERIVED"
-            xcodebuild \
-              -workspace Clawket.xcworkspace \
-              -scheme Clawket \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath "$DERIVED" \
-              CODE_SIGN_IDENTITY="-" \
-              CODE_SIGNING_REQUIRED=NO \
-              DEVELOPMENT_TEAM="" \
-              ONLY_ACTIVE_ARCH=NO \
-              build 2>&1 | tee "$LOG"
+            echo "==== error-like lines ===="
+            grep -E 'error:|fatal error|Command PhaseScriptExecution failed|CODESIGN|errSec|requires a development team|No profile|Provisioning|BUILD FAILED|The following build commands failed' "$LOG" | tail -n 120 || true
+            exit "$RC"
           fi
 
-          # Keep a short error excerpt on failure for Actions UI
           if ! find "$DERIVED/Build/Products" -type d -name 'Clawket.app' | grep -q .; then
-            echo "==== last 80 log lines ===="
-            tail -n 80 "$LOG" || true
-            echo "==== error-like lines ===="
-            grep -E 'error:|fatal error|Command PhaseScriptExecution failed|CODESIGN|errSec|requires a development team' "$LOG" | tail -n 80 || true
+            echo "Clawket.app missing after successful-looking build"
+            find "$DERIVED/Build/Products" -maxdepth 4 -type d -name '*.app' || true
             exit 1
           fi
+
+      - name: Upload xcodebuild log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-unsigned-log
+          path: dist/xcodebuild-unsigned.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Package unsigned IPA
         working-directory: apps/mobile/ios
@@ -153,48 +188,45 @@ jobs:
           echo -n "version: "
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" || true
 
-          # Strip any ad-hoc signatures so the IPA is unsigned for user re-sign
-          strip_tree() {
-            local root="$1"
-            # Remove embedded provisioning profiles if any
-            find "$root" -name 'embedded.mobileprovision' -print -delete || true
-            # Remove code signatures from bundles
-            while IFS= read -r -d '' bundle; do
-              codesign --remove-signature "$bundle" 2>/dev/null || true
-              rm -rf "$bundle/_CodeSignature" || true
-            done < <(find "$root" \( -name '*.app' -o -name '*.appex' -o -name '*.framework' -o -name '*.dylib' \) -print0)
-            # Also clear nested CodeSignature dirs
-            find "$root" -type d -name '_CodeSignature' -prune -exec rm -rf {} + 2>/dev/null || true
-          }
-          strip_tree "$APP_PATH"
+          # Ensure no provisioning profile / strip residual signatures
+          find "$APP_PATH" -name 'embedded.mobileprovision' -print -delete || true
+          while IFS= read -r -d '' bundle; do
+            codesign --remove-signature "$bundle" 2>/dev/null || true
+            rm -rf "$bundle/_CodeSignature" || true
+          done < <(find "$APP_PATH" \( -name '*.app' -o -name '*.appex' -o -name '*.framework' -o -name '*.dylib' \) -print0)
+          find "$APP_PATH" -type d -name '_CodeSignature' -prune -exec rm -rf {} + 2>/dev/null || true
 
           if [ -f "$APP_PATH/embedded.mobileprovision" ]; then
             echo "ERROR: embedded.mobileprovision still present" >&2
             exit 1
           fi
-          echo "codesign dump (expect failure / unsigned):"
+          echo "codesign dump (expect unsigned):"
           codesign -d --verbose=4 "$APP_PATH" 2>&1 || true
+
+          # Executable present?
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")
+          test -f "$APP_PATH/$EXEC"
+          file "$APP_PATH/$EXEC"
 
           STAGE="${RUNNER_TEMP}/ipa-stage"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/Payload"
           cp -R "$APP_PATH" "$STAGE/Payload/"
-          OUT="/tmp/clawket-4.0.0-community-ios-unsigned.ipa"
+          OUT="$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa"
           rm -f "$OUT"
           (cd "$STAGE" && zip -qr "$OUT" Payload)
           ls -lh "$OUT"
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cp "$OUT" "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa"
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa" | tee "$GITHUB_WORKSPACE/dist/SHA256.txt"
-          # Record build mode used
+          shasum -a 256 "$OUT" | tee "$GITHUB_WORKSPACE/dist/SHA256.txt"
           {
             echo "CLAWKET_OFFICIAL_BUILD=0"
             echo "EXPO_USE_PRECOMPILED_MODULES=0"
             echo "RevenueCat unconfigured"
             echo "EXPO_PUBLIC_UNLOCK_PRO unset"
+            echo "entitlements cleared for unsigned community build"
             echo "bundleId=com.p697.clawket"
             echo "version=4.0.0"
             echo "commit=cd8d7d94235a9350a085124c8dfd62ddef927b77"
+            echo "CODE_SIGNING_ALLOWED=NO"
           } | tee "$GITHUB_WORKSPACE/dist/BUILD_INFO.txt"
 
       - name: Upload IPA artifact
