@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-15
+    runs-on: macos-13
     timeout-minutes: 120
     env:
       CLAWKET_OFFICIAL_BUILD: "0"
