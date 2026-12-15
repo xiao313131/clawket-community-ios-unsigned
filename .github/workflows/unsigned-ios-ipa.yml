@@ -53,47 +53,54 @@ jobs:
           export CLAWKET_OFFICIAL_BUILD=0
           export EXPO_USE_PRECOMPILED_MODULES=0
           npx expo prebuild --platform ios --no-install
-          node <<'NODE'
-          const fs = require('fs');
-          const p = 'ios/Podfile.properties.json';
-          const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-          j.EXPO_USE_PRECOMPILED_MODULES = 'false';
-          fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
-          console.log('Podfile.properties.json =>', j);
-          NODE
+          node -e "const fs=require('fs');const p='ios/Podfile.properties.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.EXPO_USE_PRECOMPILED_MODULES='false';fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');console.log(j);"
 
       - name: Prepare project for unsigned / self-sign build
         working-directory: apps/mobile/ios
         run: |
           set -euo pipefail
-          # Empty entitlements that require an Apple team (aps, applinks, app groups)
-          for f in Clawket/Clawket.entitlements expo-sharing-extension/expo-sharing-extension.entitlements; do
-            if [ -f "$f" ]; then
-              cat > "$f" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
+          python3 - <<'PY'
+          from pathlib import Path
+          empty = """<?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
             <dict/>
           </plist>
-          PLIST
-              echo "cleared $f"
-            fi
-          done
+          """.replace("          <", "<").replace("            <", "  <").replace("          </", "</")
+          # cleaner empty plist
+          empty = '''<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+            <dict/>
+          </plist>
+          '''
+          # Write without leading indent artifacts
+          empty = (
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n'
+              '  <dict/>\n'
+              '</plist>\n'
+          )
+          for rel in [
+              'Clawket/Clawket.entitlements',
+              'expo-sharing-extension/expo-sharing-extension.entitlements',
+          ]:
+              p = Path(rel)
+              if p.exists():
+                  p.write_text(empty)
+                  print('cleared', rel)
 
-          python3 <<'PY'
-          from pathlib import Path
-          p = Path('Clawket.xcodeproj/project.pbxproj')
-          text = p.read_text()
-          # Fix bogus team value from Expo prebuild
+          pbx = Path('Clawket.xcodeproj/project.pbxproj')
+          text = pbx.read_text()
           text2 = text.replace('DEVELOPMENT_TEAM = undefined;', 'DEVELOPMENT_TEAM = "";')
           text2 = text2.replace('CODE_SIGN_STYLE = Automatic;', 'CODE_SIGN_STYLE = Manual;')
-          # Prefer empty identity in project so command-line overrides win cleanly
           text2 = text2.replace(
               '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";',
               '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "";',
           )
           if text2 != text:
-              p.write_text(text2)
+              pbx.write_text(text2)
               print('patched project.pbxproj signing settings')
           else:
               print('project.pbxproj already clean')
@@ -128,29 +135,27 @@ jobs:
           LOG="$RUNNER_TEMP/xcodebuild-unsigned.log"
           mkdir -p "$GITHUB_WORKSPACE/dist"
 
-          COMMON=(
-            -workspace Clawket.xcworkspace
-            -scheme Clawket
-            -configuration Release
-            -sdk iphoneos
-            -destination 'generic/platform=iOS'
-            -derivedDataPath "$DERIVED"
-            ONLY_ACTIVE_ARCH=NO
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-            CODE_SIGN_IDENTITY=
-            CODE_SIGN_ENTITLEMENTS=
-            PROVISIONING_PROFILE_SPECIFIER=
-            DEVELOPMENT_TEAM=
-          )
-
           echo "Starting xcodebuild (full log -> $LOG; not streamed to Actions)"
           set +e
-          xcodebuild "${COMMON[@]}" build >"$LOG" 2>&1
+          xcodebuild \
+            -workspace Clawket.xcworkspace \
+            -scheme Clawket \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGN_ENTITLEMENTS= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            DEVELOPMENT_TEAM= \
+            build >"$LOG" 2>&1
           RC=$?
           set -e
           echo "xcodebuild exit=$RC"
-          tail -n 40 "$LOG" || true
+          tail -n 60 "$LOG" || true
           cp "$LOG" "$GITHUB_WORKSPACE/dist/xcodebuild-unsigned.log"
 
           if [ "$RC" -ne 0 ]; then
@@ -188,7 +193,6 @@ jobs:
           echo -n "version: "
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" || true
 
-          # Ensure no provisioning profile / strip residual signatures
           find "$APP_PATH" -name 'embedded.mobileprovision' -print -delete || true
           while IFS= read -r -d '' bundle; do
             codesign --remove-signature "$bundle" 2>/dev/null || true
@@ -203,7 +207,6 @@ jobs:
           echo "codesign dump (expect unsigned):"
           codesign -d --verbose=4 "$APP_PATH" 2>&1 || true
 
-          # Executable present?
           EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")
           test -f "$APP_PATH/$EXEC"
           file "$APP_PATH/$EXEC"
