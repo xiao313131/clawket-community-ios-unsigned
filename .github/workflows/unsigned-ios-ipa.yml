@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       CLAWKET_OFFICIAL_BUILD: "0"
@@ -28,7 +28,7 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Select Xcode 26 (Swift tools 6.2 needed by ExpoModulesJSI)
+      - name: Select newest Xcode 26.x (Swift 6.3 treats the expo-modules-jsi diagnostics as warnings)
         run: |
           ls -d /Applications/Xcode_26*.app || true
           XCODE="$(ls -d /Applications/Xcode_26*.app | sort | tail -n 1)"
