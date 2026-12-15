@@ -14,7 +14,8 @@ jobs:
     timeout-minutes: 120
     env:
       CLAWKET_OFFICIAL_BUILD: "0"
-      # Keep RevenueCat / unlock flags unset for community Pro
+      # Avoid ExpoModulesJSI nested xcframework script that breaks with unsigned builds
+      EXPO_USE_PRECOMPILED_MODULES: "0"
     steps:
       - name: Checkout Clawket source
         uses: actions/checkout@v4
@@ -51,37 +52,52 @@ jobs:
             EXPO_PUBLIC_REVENUECAT_PRO_OFFERING_ID EXPO_PUBLIC_REVENUECAT_PRO_PACKAGE_ID \
             EXPO_PUBLIC_REVENUECAT_TEST_API_KEY || true
           export CLAWKET_OFFICIAL_BUILD=0
+          export EXPO_USE_PRECOMPILED_MODULES=0
           npx expo prebuild --platform ios --no-install
+          # Force-disable precompiled modules in Podfile.properties.json
+          node <<'NODE'
+          const fs = require('fs');
+          const p = 'ios/Podfile.properties.json';
+          const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+          j.EXPO_USE_PRECOMPILED_MODULES = 'false';
+          fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
+          console.log('Podfile.properties.json =>', j);
+          NODE
 
       - name: CocoaPods install
         working-directory: apps/mobile/ios
         run: |
+          export EXPO_USE_PRECOMPILED_MODULES=0
           pod install --repo-update
 
       - name: Show Xcode / schemes
         working-directory: apps/mobile/ios
         run: |
           xcodebuild -version
-          xcodebuild -list -workspace Clawket.xcworkspace || xcodebuild -list -project Clawket.xcodeproj
+          xcodebuild -list -workspace Clawket.xcworkspace
 
       - name: Build unsigned Release (iphoneos)
         working-directory: apps/mobile/ios
         run: |
           set -euo pipefail
           export CLAWKET_OFFICIAL_BUILD=0
+          export EXPO_USE_PRECOMPILED_MODULES=0
           unset EXPO_PUBLIC_UNLOCK_PRO || true
           unset EXPO_PUBLIC_REVENUECAT_ENABLED EXPO_PUBLIC_REVENUECAT_APPLE_API_KEY \
             EXPO_PUBLIC_REVENUECAT_GOOGLE_API_KEY EXPO_PUBLIC_REVENUECAT_PRO_ENTITLEMENT_ID \
             EXPO_PUBLIC_REVENUECAT_PRO_OFFERING_ID EXPO_PUBLIC_REVENUECAT_PRO_PACKAGE_ID \
             EXPO_PUBLIC_REVENUECAT_TEST_API_KEY || true
 
-          WORKSPACE="Clawket.xcworkspace"
-          SCHEME="Clawket"
           DERIVED="${PWD}/DerivedDataUnsigned"
+          rm -rf "$DERIVED"
+          LOG="$RUNNER_TEMP/xcodebuild-unsigned.log"
 
+          # Prefer a fully unsigned compile. If Expo nested scripts still choke,
+          # fall back to ad-hoc (- identity) then strip signatures when packaging.
+          set +e
           xcodebuild \
-            -workspace "$WORKSPACE" \
-            -scheme "$SCHEME" \
+            -workspace Clawket.xcworkspace \
+            -scheme Clawket \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -93,21 +109,35 @@ jobs:
             PROVISIONING_PROFILE_SPECIFIER="" \
             DEVELOPMENT_TEAM="" \
             ONLY_ACTIVE_ARCH=NO \
-            build | xcpretty || xcodebuild \
-            -workspace "$WORKSPACE" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$DERIVED" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            DEVELOPMENT_TEAM="" \
-            ONLY_ACTIVE_ARCH=NO \
-            build
+            build 2>&1 | tee "$LOG"
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -ne 0 ]; then
+            echo "Unsigned CODE_SIGNING_ALLOWED=NO failed (rc=$RC). Retrying with ad-hoc CODE_SIGN_IDENTITY=- ..."
+            rm -rf "$DERIVED"
+            xcodebuild \
+              -workspace Clawket.xcworkspace \
+              -scheme Clawket \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$DERIVED" \
+              CODE_SIGN_IDENTITY="-" \
+              CODE_SIGNING_REQUIRED=NO \
+              DEVELOPMENT_TEAM="" \
+              ONLY_ACTIVE_ARCH=NO \
+              build 2>&1 | tee "$LOG"
+          fi
+
+          # Keep a short error excerpt on failure for Actions UI
+          if ! find "$DERIVED/Build/Products" -type d -name 'Clawket.app' | grep -q .; then
+            echo "==== last 80 log lines ===="
+            tail -n 80 "$LOG" || true
+            echo "==== error-like lines ===="
+            grep -E 'error:|fatal error|Command PhaseScriptExecution failed|CODESIGN|errSec|requires a development team' "$LOG" | tail -n 80 || true
+            exit 1
+          fi
 
       - name: Package unsigned IPA
         working-directory: apps/mobile/ios
@@ -115,23 +145,35 @@ jobs:
           set -euo pipefail
           DERIVED="${PWD}/DerivedDataUnsigned"
           APP_PATH="$(find "$DERIVED/Build/Products" -type d -name 'Clawket.app' | head -n 1)"
-          if [ -z "$APP_PATH" ]; then
-            echo "Clawket.app not found under DerivedData" >&2
-            find "$DERIVED/Build/Products" -maxdepth 4 -type d -name '*.app' || true
-            exit 1
-          fi
           echo "Using APP: $APP_PATH"
           ls -la "$APP_PATH"
           test -f "$APP_PATH/Info.plist"
+          echo -n "bundle id: "
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
+          echo -n "version: "
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" || true
 
-          # Confirm unsigned / no embedded profile
+          # Strip any ad-hoc signatures so the IPA is unsigned for user re-sign
+          strip_tree() {
+            local root="$1"
+            # Remove embedded provisioning profiles if any
+            find "$root" -name 'embedded.mobileprovision' -print -delete || true
+            # Remove code signatures from bundles
+            while IFS= read -r -d '' bundle; do
+              codesign --remove-signature "$bundle" 2>/dev/null || true
+              rm -rf "$bundle/_CodeSignature" || true
+            done < <(find "$root" \( -name '*.app' -o -name '*.appex' -o -name '*.framework' -o -name '*.dylib' \) -print0)
+            # Also clear nested CodeSignature dirs
+            find "$root" -type d -name '_CodeSignature' -prune -exec rm -rf {} + 2>/dev/null || true
+          }
+          strip_tree "$APP_PATH"
+
           if [ -f "$APP_PATH/embedded.mobileprovision" ]; then
-            echo "ERROR: embedded.mobileprovision present; refusing to ship as unsigned" >&2
+            echo "ERROR: embedded.mobileprovision still present" >&2
             exit 1
           fi
-          codesign -d --verbose=2 "$APP_PATH" 2>&1 || echo "(expected: unsigned or ad-hoc stub)"
+          echo "codesign dump (expect failure / unsigned):"
+          codesign -d --verbose=4 "$APP_PATH" 2>&1 || true
 
           STAGE="${RUNNER_TEMP}/ipa-stage"
           rm -rf "$STAGE"
@@ -144,6 +186,16 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$OUT" "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa"
           shasum -a 256 "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa" | tee "$GITHUB_WORKSPACE/dist/SHA256.txt"
+          # Record build mode used
+          {
+            echo "CLAWKET_OFFICIAL_BUILD=0"
+            echo "EXPO_USE_PRECOMPILED_MODULES=0"
+            echo "RevenueCat unconfigured"
+            echo "EXPO_PUBLIC_UNLOCK_PRO unset"
+            echo "bundleId=com.p697.clawket"
+            echo "version=4.0.0"
+            echo "commit=cd8d7d94235a9350a085124c8dfd62ddef927b77"
+          } | tee "$GITHUB_WORKSPACE/dist/BUILD_INFO.txt"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -152,5 +204,6 @@ jobs:
           path: |
             dist/clawket-4.0.0-community-ios-unsigned.ipa
             dist/SHA256.txt
+            dist/BUILD_INFO.txt
           if-no-files-found: error
           retention-days: 14
