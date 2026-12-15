@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-unsigned-ipa:
-    runs-on: macos-13
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       CLAWKET_OFFICIAL_BUILD: "0"
@@ -27,6 +27,15 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+
+      - name: Select Xcode 26 (Swift tools 6.2 needed by ExpoModulesJSI)
+        run: |
+          ls -d /Applications/Xcode_26*.app || true
+          XCODE="$(ls -d /Applications/Xcode_26*.app | sort | tail -n 1)"
+          echo "Selecting $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+          swift --version
 
       - name: Install JS dependencies
         run: npm ci
@@ -54,57 +63,6 @@ jobs:
           export EXPO_USE_PRECOMPILED_MODULES=0
           npx expo prebuild --platform ios --no-install
           node -e "const fs=require('fs');const p='ios/Podfile.properties.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.EXPO_USE_PRECOMPILED_MODULES='false';fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n');console.log(j);"
-
-      - name: Prepare project for unsigned / self-sign build
-        working-directory: apps/mobile/ios
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          empty = """<?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-            <dict/>
-          </plist>
-          """.replace("          <", "<").replace("            <", "  <").replace("          </", "</")
-          # cleaner empty plist
-          empty = '''<?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-            <dict/>
-          </plist>
-          '''
-          # Write without leading indent artifacts
-          empty = (
-              '<?xml version="1.0" encoding="UTF-8"?>\n'
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-              '<plist version="1.0">\n'
-              '  <dict/>\n'
-              '</plist>\n'
-          )
-          for rel in [
-              'Clawket/Clawket.entitlements',
-              'expo-sharing-extension/expo-sharing-extension.entitlements',
-          ]:
-              p = Path(rel)
-              if p.exists():
-                  p.write_text(empty)
-                  print('cleared', rel)
-
-          pbx = Path('Clawket.xcodeproj/project.pbxproj')
-          text = pbx.read_text()
-          text2 = text.replace('DEVELOPMENT_TEAM = undefined;', 'DEVELOPMENT_TEAM = "";')
-          text2 = text2.replace('CODE_SIGN_STYLE = Automatic;', 'CODE_SIGN_STYLE = Manual;')
-          text2 = text2.replace(
-              '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";',
-              '"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "";',
-          )
-          if text2 != text:
-              pbx.write_text(text2)
-              print('patched project.pbxproj signing settings')
-          else:
-              print('project.pbxproj already clean')
-          PY
 
       - name: CocoaPods install
         working-directory: apps/mobile/ios
@@ -225,7 +183,7 @@ jobs:
             echo "EXPO_USE_PRECOMPILED_MODULES=0"
             echo "RevenueCat unconfigured"
             echo "EXPO_PUBLIC_UNLOCK_PRO unset"
-            echo "entitlements cleared for unsigned community build"
+            echo "entitlements: upstream defaults (not cleared)"
             echo "bundleId=com.p697.clawket"
             echo "version=4.0.0"
             echo "commit=cd8d7d94235a9350a085124c8dfd62ddef927b77"
