@@ -40,6 +40,19 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
+      - name: Patch expo-modules-jsi RuntimeScheduler for Swift 6.2 (Xcode 26.2/26.3)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI-Cxx/include/RuntimeScheduler.h')
+          t = p.read_text()
+          n = t.count('SWIFT_RETURNS_RETAINED RuntimeScheduler(')
+          print('occurrences before:', n)
+          t = t.replace('SWIFT_RETURNS_RETAINED RuntimeScheduler(', 'RuntimeScheduler(')
+          p.write_text(t)
+          print('occurrences after:', p.read_text().count('SWIFT_RETURNS_RETAINED RuntimeScheduler('))
+          PY
+
       - name: Community public-config check
         working-directory: apps/mobile
         run: |
