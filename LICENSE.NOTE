@@ -1,0 +1,5 @@
+This repository hosts a GitHub Actions workflow that builds software from
+https://github.com/p697/clawket which is licensed under AGPL-3.0-only.
+
+The upstream LICENSE applies to the checked-out source and build products.
+See: https://github.com/p697/clawket/blob/cd8d7d94235a9350a085124c8dfd62ddef927b77/LICENSE

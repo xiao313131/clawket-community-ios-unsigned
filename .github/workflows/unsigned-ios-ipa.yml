@@ -1,0 +1,156 @@
+name: Unsigned community iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CLAWKET_OFFICIAL_BUILD: "0"
+      # Keep RevenueCat / unlock flags unset for community Pro
+    steps:
+      - name: Checkout Clawket source
+        uses: actions/checkout@v4
+        with:
+          repository: p697/clawket
+          ref: cd8d7d94235a9350a085124c8dfd62ddef927b77
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Community public-config check
+        working-directory: apps/mobile
+        run: |
+          unset EXPO_PUBLIC_UNLOCK_PRO || true
+          unset EXPO_PUBLIC_REVENUECAT_ENABLED EXPO_PUBLIC_REVENUECAT_APPLE_API_KEY \
+            EXPO_PUBLIC_REVENUECAT_GOOGLE_API_KEY EXPO_PUBLIC_REVENUECAT_PRO_ENTITLEMENT_ID \
+            EXPO_PUBLIC_REVENUECAT_PRO_OFFERING_ID EXPO_PUBLIC_REVENUECAT_PRO_PACKAGE_ID \
+            EXPO_PUBLIC_REVENUECAT_TEST_API_KEY || true
+          export CLAWKET_OFFICIAL_BUILD=0
+          node scripts/check-public-config.mjs --platform=ios
+
+      - name: Expo prebuild iOS
+        working-directory: apps/mobile
+        run: |
+          unset EXPO_PUBLIC_UNLOCK_PRO || true
+          unset EXPO_PUBLIC_REVENUECAT_ENABLED EXPO_PUBLIC_REVENUECAT_APPLE_API_KEY \
+            EXPO_PUBLIC_REVENUECAT_GOOGLE_API_KEY EXPO_PUBLIC_REVENUECAT_PRO_ENTITLEMENT_ID \
+            EXPO_PUBLIC_REVENUECAT_PRO_OFFERING_ID EXPO_PUBLIC_REVENUECAT_PRO_PACKAGE_ID \
+            EXPO_PUBLIC_REVENUECAT_TEST_API_KEY || true
+          export CLAWKET_OFFICIAL_BUILD=0
+          npx expo prebuild --platform ios --no-install
+
+      - name: CocoaPods install
+        working-directory: apps/mobile/ios
+        run: |
+          pod install --repo-update
+
+      - name: Show Xcode / schemes
+        working-directory: apps/mobile/ios
+        run: |
+          xcodebuild -version
+          xcodebuild -list -workspace Clawket.xcworkspace || xcodebuild -list -project Clawket.xcodeproj
+
+      - name: Build unsigned Release (iphoneos)
+        working-directory: apps/mobile/ios
+        run: |
+          set -euo pipefail
+          export CLAWKET_OFFICIAL_BUILD=0
+          unset EXPO_PUBLIC_UNLOCK_PRO || true
+          unset EXPO_PUBLIC_REVENUECAT_ENABLED EXPO_PUBLIC_REVENUECAT_APPLE_API_KEY \
+            EXPO_PUBLIC_REVENUECAT_GOOGLE_API_KEY EXPO_PUBLIC_REVENUECAT_PRO_ENTITLEMENT_ID \
+            EXPO_PUBLIC_REVENUECAT_PRO_OFFERING_ID EXPO_PUBLIC_REVENUECAT_PRO_PACKAGE_ID \
+            EXPO_PUBLIC_REVENUECAT_TEST_API_KEY || true
+
+          WORKSPACE="Clawket.xcworkspace"
+          SCHEME="Clawket"
+          DERIVED="${PWD}/DerivedDataUnsigned"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build | xcpretty || xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: apps/mobile/ios
+        run: |
+          set -euo pipefail
+          DERIVED="${PWD}/DerivedDataUnsigned"
+          APP_PATH="$(find "$DERIVED/Build/Products" -type d -name 'Clawket.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "Clawket.app not found under DerivedData" >&2
+            find "$DERIVED/Build/Products" -maxdepth 4 -type d -name '*.app' || true
+            exit 1
+          fi
+          echo "Using APP: $APP_PATH"
+          ls -la "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist" || true
+
+          # Confirm unsigned / no embedded profile
+          if [ -f "$APP_PATH/embedded.mobileprovision" ]; then
+            echo "ERROR: embedded.mobileprovision present; refusing to ship as unsigned" >&2
+            exit 1
+          fi
+          codesign -d --verbose=2 "$APP_PATH" 2>&1 || echo "(expected: unsigned or ad-hoc stub)"
+
+          STAGE="${RUNNER_TEMP}/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/"
+          OUT="/tmp/clawket-4.0.0-community-ios-unsigned.ipa"
+          rm -f "$OUT"
+          (cd "$STAGE" && zip -qr "$OUT" Payload)
+          ls -lh "$OUT"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$OUT" "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/clawket-4.0.0-community-ios-unsigned.ipa" | tee "$GITHUB_WORKSPACE/dist/SHA256.txt"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clawket-4.0.0-community-ios-unsigned
+          path: |
+            dist/clawket-4.0.0-community-ios-unsigned.ipa
+            dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 14
